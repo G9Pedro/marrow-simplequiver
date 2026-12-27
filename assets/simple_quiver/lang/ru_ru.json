@@ -1,0 +1,6 @@
+{
+  "item.simple_quiver.quiver": "Колчан",
+  "item.simple_quiver.quiver.selected_arrow": "Выбрано: ",
+  "item.simple_quiver.quiver.fullness": "%s/%s",
+  "key.category.simple_quiver.category": null
+}

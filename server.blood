@@ -1,0 +1,449 @@
+namespace simplequiver
+
+// Every change here moves arrows from one place to another. A bow or crossbow only draws arrows
+// that are in a hand or the inventory, so the selected arrow is moved there when a draw starts and
+// moved back when the draw ends without spending it. It is never copied.
+
+const SPECTATOR: u8 = 3u8
+const PICKUP_DELAY_DUMP: i32 = 40i32
+const PICKUP_DELAY_SPILL: i32 = 10i32
+
+/// An arrow moved out of a quiver for the draw in progress.
+@derive(Copy)
+priv struct Nocked {
+    player: u32
+    /// Inventory slot the arrow was put in.
+    slot: u16
+    /// Inventory slot of the quiver it came from.
+    home: u16
+    kind: Kind
+    /// Where its kind sat in the quiver.
+    at: u64
+}
+
+priv struct Server {
+    nocked: Vec<Nocked>
+}
+
+priv fn server_new() -> std.Box<Server> {
+    std.Box.new<Server>(Server { nocked: Vec.new<Nocked>() })
+}
+
+priv fn claim_server() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>() { server_new() }
+}
+
+priv fn forget(mut list: Vec<Nocked>, i: u64) {
+    let _d: Nocked = list.swap_remove(i) catch { std.NotFound { .. } => return }
+}
+
+/// Forgets draws in progress. Their arrows stay where they are.
+pub fn reset_state() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+}
+
+pub fn channel() -> u64 {
+    marrow.channel_hash("simplequiver:cycle")
+}
+
+priv fn bow_hash() -> u64 {
+    std.hash.xxh64("minecraft:bow", 0u64)
+}
+
+priv fn crossbow_hash() -> u64 {
+    std.hash.xxh64("minecraft:crossbow", 0u64)
+}
+
+/// Upstream's `c:arrows`: what a quiver accepts.
+pub fn storable(s: marrow.StackHandle) -> bool needs { marrow.Data } {
+    marrow.stack_has_tag(s, "c:arrows")
+}
+
+/// What a bow takes from a hand or the inventory.
+priv fn shootable(s: marrow.StackHandle) -> bool needs { marrow.Data } {
+    marrow.stack_has_tag(s, "minecraft:arrows")
+}
+
+priv fn spectator(player: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_vitals(player) is .Some(v) && v.game_mode == SPECTATOR
+}
+
+priv fn dead(player: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_vitals(player) is .Some(v) && (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32
+}
+
+/// The inventory slots a quiver is looked for in: the off hand, then the rest in order.
+pub fn search_slot(i: u64) -> u16 {
+    if i == 0u64 { OFFHAND } else { (i - 1u64).to_u32().to_u16() }
+}
+
+pub const SEARCH_SLOTS: u64 = 37u64
+
+/// The first quiver of the player that has arrows, and its slot.
+pub fn loaded_quiver(player: u32) -> Option<(u16, u32, Quiver)> needs { marrow.WorldRead } {
+    for i in 0u64..SEARCH_SLOTS {
+        let slot: u16 = search_slot(i)
+        let s: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, slot)
+        if is_quiver(s) && read(meta_of(s)) is .Some(q) && q.kinds.len() > 0u64 {
+            return .Some((slot, meta_of(s), move q))
+        }
+    }
+    .None
+}
+
+priv fn sound(player: u32, name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(e) = marrow.WorldRead.entity_get(marrow.player_entity(player)) else { return }
+    marrow.WorldWrite.play_sound(std.hash.xxh64(name, 0u64), 0u64, e.dim, e.pos, 0.8f32, 1.0f32, 0u16)
+}
+
+priv fn charged(meta: u32) -> bool needs { marrow.WorldRead } {
+    if meta == 0u32 || meta == marrow.META_ID_INVALID {
+        return false
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    marrow.WorldRead.component_read(meta, component.component_key_hash("minecraft:charged_projectiles"), mut buf) > 0i64
+}
+
+/// Whether `held` is still the arrow that was nocked.
+priv fn still_there(held: marrow.StackHandle, n: Nocked) -> bool {
+    !marrow.stack_handle_is_empty(held) && held.key.bits == n.kind.hash && meta_of(held) == n.kind.meta
+}
+
+/// Where the arrow goes so that vanilla picks it before any other: the off hand when it is free,
+/// else an empty slot ahead of every arrow in the inventory.
+priv fn nock_slot(player: u32) -> Option<u16> needs { marrow.WorldRead, marrow.Data } {
+    if marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(player, OFFHAND)) {
+        return .Some(OFFHAND)
+    }
+    for i in 0u64..36u64 {
+        let s: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, i.to_u32().to_u16())
+        if marrow.stack_handle_is_empty(s) {
+            return .Some(i.to_u32().to_u16())
+        }
+        if shootable(s) {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Writes `q` into the quiver in `slot` and `kind` into the empty `to`. Both or neither.
+priv fn move_out(player: u32, slot: u16, meta: u32, q: Quiver, kind: Kind, to: u16) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite }
+{
+    // An arrow the host cannot make a stack of would vanish when it is written.
+    if kind.meta != 0u32 && marrow.WorldRead.item_details_for(kind.hash, kind.meta).is_none() {
+        return false
+    }
+    let .Some(next) = write(meta, q) else { return false }
+    if !marrow.WorldWrite.set_player_slot(player, slot, quiver_stack(next)) {
+        return false
+    }
+    if !marrow.WorldWrite.set_player_slot(player, to, arrow_stack(kind, 1u32)) {
+        let _r: bool = marrow.WorldWrite.set_player_slot(player, slot, quiver_stack(meta))
+        return false
+    }
+    true
+}
+
+/// Moves the selected arrow to where the draw about to start will find it.
+priv fn nock(mut v: Server, player: u32, weapon: u64, weapon_meta: u32)
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data }
+{
+    for i in 0u64..v.nocked.len() {
+        if v.nocked[i].player == player {
+            if still_there(marrow.WorldRead.player_slot_get(player, v.nocked[i].slot), v.nocked[i]) {
+                return
+            }
+            forget(mut v.nocked, i)
+            break
+        }
+    }
+    let crossbow: bool = weapon == crossbow_hash()
+    if crossbow && charged(weapon_meta) {
+        return
+    }
+    let selected: u16 = marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()
+    let main: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, selected)
+    let off: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, OFFHAND)
+    // An arrow held in a hand comes first, as upstream has it.
+    if shootable(main) || shootable(off) {
+        return
+    }
+    let rocket: u64 = std.hash.xxh64("minecraft:firework_rocket", 0u64)
+    if crossbow && ((!marrow.stack_handle_is_empty(main) && main.key.bits == rocket)
+        || (!marrow.stack_handle_is_empty(off) && off.key.bits == rocket)) {
+        return
+    }
+    let .Some((home, meta, q)) = loaded_quiver(player) else { return }
+    let .Some(to) = nock_slot(player) else { return }
+    let .Some((kind, at)) = take_selected(mut q) else { return }
+    if !shootable(arrow_stack(kind, 1u32)) {
+        return
+    }
+    if move_out(player, home, meta, q, kind, to) {
+        v.nocked.push(Nocked { player: player, slot: to, home: home, kind: kind, at: at })
+    }
+}
+
+/// The quiver an unspent arrow goes back to: the one it came from, else any with room.
+priv fn home_for(player: u32, n: Nocked) -> Option<(u16, u32, Quiver)> needs { marrow.WorldRead } {
+    for i in 0u64..(SEARCH_SLOTS + 1u64) {
+        let slot: u16 = if i == 0u64 { n.home } else { search_slot(i - 1u64) }
+        let s: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, slot)
+        if is_quiver(s) && read(meta_of(s)) is .Some(q) && room_for(q, n.kind.size) > 0u32 {
+            return .Some((slot, meta_of(s), move q))
+        }
+    }
+    .None
+}
+
+/// Moves an arrow the draw did not spend back into a quiver. With nowhere to go it stays put.
+priv fn give_back(n: Nocked) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(n.player, n.slot)
+    if !still_there(held, n) {
+        return
+    }
+    let .Some((home, meta, q)) = home_for(n.player, n) else { return }
+    put_back(mut q, n.kind, n.at)
+    let .Some(next) = write(meta, q) else { return }
+    let left: marrow.StackHandle = if held.amount > 1i64 {
+        arrow_stack(n.kind, (held.amount - 1i64).to_u32())
+    } else {
+        marrow.stack_handle_empty()
+    }
+    if !marrow.WorldWrite.set_player_slot(n.player, n.slot, left) {
+        return
+    }
+    if !marrow.WorldWrite.set_player_slot(n.player, home, quiver_stack(next)) {
+        let _r: bool = marrow.WorldWrite.set_player_slot(n.player, n.slot, held)
+    }
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let i: u64 = 0u64
+    while i < v[0u64].nocked.len() {
+        let n: Nocked = v[0u64].nocked[i]
+        let use: marrow.PlayerUseState = marrow.WorldRead.player_use_state(n.player)
+        // Nothing moves for the dead: the arrow waits for the respawn, and is gone from the slot
+        // by then when it dropped.
+        if dead(n.player) || (use.is_using && (use.item_hash == bow_hash() || use.item_hash == crossbow_hash())) {
+            i += 1u64
+        } else {
+            give_back(n)
+            forget(mut v[0u64].nocked, i)
+        }
+    }
+}
+
+/// Selects the next arrow. An arrow already nocked is swapped for the new one.
+pub fn cycle_for(player: u32, forward: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if player == 0u32 || spectator(player) || dead(player) {
+        return
+    }
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    for i in 0u64..v[0u64].nocked.len() {
+        let n: Nocked = v[0u64].nocked[i]
+        let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, n.slot)
+        if n.player != player || !still_there(held, n) {
+            continue
+        }
+        // More of the same arrow joined the nocked one: writing another kind here would delete them.
+        if held.amount != 1i64 {
+            return
+        }
+        // Everything is worked out on one copy, then each slot is written once.
+        let .Some((home, meta, q)) = home_for(player, n) else { return }
+        put_back(mut q, n.kind, n.at)
+        if !cycle(mut q, forward) {
+            return
+        }
+        let .Some((kind, at)) = take_selected(mut q) else { return }
+        if move_out(player, home, meta, q, kind, n.slot) {
+            v[0u64].nocked[i] = Nocked { player: player, slot: n.slot, home: home, kind: kind, at: at }
+        }
+        return
+    }
+    let .Some((slot, meta, q)) = loaded_quiver(player) else { return }
+    if !cycle(mut q, forward) {
+        return
+    }
+    let .Some(next) = write(meta, q) else { return }
+    let _w: bool = marrow.WorldWrite.set_player_slot(player, slot, quiver_stack(next))
+}
+
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let buf: [u8; 8] = [0u8; 8]
+    for _i in 0u64..8u64 {
+        let .Some((sender, len)) = marrow.Net.recv(channel(), mut buf) else { break }
+        if len >= 1u32 {
+            cycle_for(sender, buf[0u64] == 1u8)
+        }
+    }
+}
+
+/// An arrow about to be picked up goes into the first quiver with room.
+pub fn on_item_pickup(ev: marrow.ItemPickupEvent) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if ev.player_id == 0u32 || ev.count == 0u32 || ev.meta_id == marrow.META_ID_INVALID {
+        return
+    }
+    let kind: Kind = Kind { hash: ev.item_hash, meta: ev.meta_id, damage: 0u32, size: size_of(ev.item_hash, ev.meta_id), count: ev.count }
+    if !storable(arrow_stack(kind, 1u32)) {
+        return
+    }
+    for i in 0u64..SEARCH_SLOTS {
+        let slot: u16 = search_slot(i)
+        let s: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+        if !is_quiver(s) {
+            continue
+        }
+        let .Some(q) = read(meta_of(s)) else { continue }
+        let n: u32 = add(mut q, kind, ev.count)
+        if n == 0u32 {
+            continue
+        }
+        let .Some(next) = write(meta_of(s), q) else { continue }
+        if !marrow.WorldWrite.set_player_slot(ev.player_id, slot, quiver_stack(next)) {
+            return
+        }
+        if !marrow.WorldWrite.item_pickup_set_consumed(n) {
+            let _r: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, s)
+        }
+        return
+    }
+}
+
+/// Right clicks with or on a quiver in an inventory screen, as a bundle handles them.
+priv fn stack_click() needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Core } {
+    let .Some(c) = marrow.WorldWrite.item_stack_click_context() else { return }
+    if c.action != marrow.CLICK_ACTION_SECONDARY || c.self_item_hash != quiver_hash() {
+        return
+    }
+    // The click is the quiver's from here on, whatever comes of it.
+    marrow.Core.cancel_event()
+    if (c.flags & marrow.STACK_CLICK_FLAG_ALLOW_MOD) == 0u16 || c.self_count != 1u32 {
+        return
+    }
+    let .Some(q) = read(c.self_meta_id) else { return }
+    if c.other_item_hash == 0u64 || c.other_count == 0u32 {
+        let .Some(out) = remove_first(mut q) else { return }
+        let .Some(next) = write(c.self_meta_id, q) else { return }
+        if marrow.WorldWrite.item_stack_click_set_result(quiver_hash(), next, 1u32, out.hash, out.meta, out.count) {
+            sound(c.player_id, "minecraft:item.bundle.remove_one")
+        }
+        return
+    }
+    let other: Kind = Kind { hash: c.other_item_hash, meta: c.other_meta_id, damage: 0u32, size: size_of(c.other_item_hash, c.other_meta_id), count: c.other_count }
+    if other.meta == marrow.META_ID_INVALID || !storable(arrow_stack(other, 1u32)) {
+        return
+    }
+    let n: u32 = add(mut q, other, c.other_count)
+    if n == 0u32 {
+        return
+    }
+    let .Some(next) = write(c.self_meta_id, q) else { return }
+    let left: u32 = c.other_count - n
+    let left_hash: u64 = if left > 0u32 { other.hash } else { 0u64 }
+    let left_meta: u32 = if left > 0u32 { other.meta } else { 0u32 }
+    if marrow.WorldWrite.item_stack_click_set_result(quiver_hash(), next, 1u32, left_hash, left_meta, left) {
+        sound(c.player_id, "minecraft:item.bundle.insert")
+    }
+}
+
+/// Drops every arrow of `q` at `pos`. What the host refuses stays in the returned quiver.
+priv fn drop_all(q: Quiver, dim: i32, pos: marrow.Vec3d, delay: i32) -> Quiver needs { marrow.WorldWrite } {
+    let kept: Quiver = Quiver { kinds: Vec.new<Kind>(), active: 0u64 }
+    for i in 0u64..q.kinds.len() {
+        let k: Kind = q.kinds[i]
+        let left: u32 = k.count
+        let stack: u32 = std.num.max(std.num.min(k.size, 64u32), 1u32)
+        while left > 0u32 {
+            let n: u32 = std.num.min(left, stack)
+            let still: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.2f64, z: 0.0f64 }
+            if !marrow.WorldWrite.drop_item_ex(dim, pos, still, arrow_stack(k, n), delay) {
+                break
+            }
+            left -= n
+        }
+        if left > 0u32 {
+            let rest: Kind = k
+            rest.count = left
+            kept.kinds.push(rest)
+        }
+    }
+    move kept
+}
+
+/// Using a quiver in the main hand empties it onto the ground. `true` when it had arrows.
+priv fn dump(player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, slot)
+    if !is_quiver(held) {
+        return false
+    }
+    let meta: u32 = meta_of(held)
+    let .Some(q) = read(meta) else { return false }
+    if q.kinds.len() == 0u64 {
+        return false
+    }
+    let .Some(e) = marrow.WorldRead.entity_get(marrow.player_entity(player)) else { return false }
+    let empty: Quiver = Quiver { kinds: Vec.new<Kind>(), active: 0u64 }
+    let .Some(bare) = write(meta, empty) else { return false }
+    // Empty the quiver first: a failure then leaves arrows in it, never a second set.
+    if !marrow.WorldWrite.set_player_slot(player, slot, quiver_stack(bare)) {
+        return false
+    }
+    let at: marrow.Vec3d = marrow.Vec3d { x: e.pos.x, y: e.pos.y + 1.3f64, z: e.pos.z }
+    let kept: Quiver = drop_all(q, e.dim, at, PICKUP_DELAY_DUMP)
+    if kept.kinds.len() > 0u64 && write(meta, kept) is .Some(back) {
+        let _w: bool = marrow.WorldWrite.set_player_slot(player, slot, quiver_stack(back))
+    }
+    sound(player, "minecraft:item.bundle.drop_contents")
+    true
+}
+
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) != 0u32 {
+        stack_click()
+        return
+    }
+    // Only a use in the air: a use on a block is followed by this one unless the block takes it.
+    if ev.player_id == 0u32 || ev.face <= 5u8 || !marrow.event_is_plain_item_use(ev) || spectator(ev.player_id) {
+        return
+    }
+    if ev.item_hash == quiver_hash() {
+        if ev.hand == 0u8 && dump(ev.player_id) {
+            marrow.Core.cancel_event()
+        }
+    } else if ev.item_hash == bow_hash() || ev.item_hash == crossbow_hash() {
+        let .Some(lease) = claim_server() else { return }
+        defer marrow.state_release<std.Box<Server>>(move lease)
+        let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        nock(mut v[0u64], ev.player_id, ev.item_hash, ev.meta_id)
+    }
+}
+
+/// A destroyed quiver spills its arrows, as upstream's does.
+pub fn on_item_lost(ev: marrow.ItemLostEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.reason != marrow.ITEM_LOST_DAMAGE || ev.item_hash != quiver_hash() {
+        return
+    }
+    let .Some(q) = read(ev.meta_id) else { return }
+    let at: marrow.Vec3d = marrow.Vec3d { x: ev.x, y: ev.y, z: ev.z }
+    let _kept: Quiver = drop_all(q, ev.dim, at, PICKUP_DELAY_SPILL)
+}
+
+pub fn on_world_load() needs { marrow.Core } {
+    reset_state()
+    reset_client()
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    reset_state()
+}

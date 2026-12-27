@@ -1,0 +1,522 @@
+namespace simplequiver
+
+// SimHost tests: every arrow is in exactly one place, and the count never changes unless a shot
+// spent it.
+
+const ME: u32 = 7u32
+const ARROW: str = "minecraft:arrow"
+const SPECTRAL: str = "minecraft:spectral_arrow"
+const DIRT: str = "minecraft:dirt"
+
+priv fn h(id: str) -> u64 {
+    std.hash.xxh64(id, 0u64)
+}
+
+priv fn pile(id: str, n: u32) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(h(id)), amount: n.to_i64(), aux_val: 0u64 }
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    let arrows: [u64; 2] = [h(ARROW), h(SPECTRAL)]
+    marrow.sim_add_named_tag(s, marrow.TAG_KIND_ITEM, "c:arrows", arrows)
+    marrow.sim_add_named_tag(s, marrow.TAG_KIND_ITEM, "minecraft:arrows", arrows)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_chunk_loaded_locked(mut st, 0i32, 0i32, 0i32, true)
+    })
+    let _ = marrow.sim_add_player(s, ME, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    mode(s, ME, 0u8)
+    marrow.sim_set_player_selected_slot(s, ME.to_u64(), 0u32)
+    provide { marrow.SimHost(s) } {
+        reset_state()
+    }
+    s
+}
+
+priv fn mode(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, player: u32, game_mode: u8) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.game_mode = game_mode
+    marrow.sim_set_player_vitals(s, player, .Some(v))
+}
+
+priv fn put(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, stack: marrow.StackHandle) {
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.set_player_slot(ME, slot, stack)
+    }
+}
+
+priv fn get(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> marrow.StackHandle {
+    provide { marrow.SimHost(s) } {
+        marrow.WorldRead.player_slot_get(ME, slot)
+    }
+}
+
+/// How many of `id` are in `slot`.
+priv fn lying(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, id: str) -> u32 {
+    let g: marrow.StackHandle = get(s, slot)
+    if marrow.stack_handle_is_empty(g) || g.key.bits != h(id) { 0u32 } else { g.amount.to_u32() }
+}
+
+/// An empty quiver in `slot`.
+priv fn quiver_in(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) {
+    provide { marrow.SimHost(s) } {
+        let q: Quiver = Quiver { kinds: Vec.new<Kind>(), active: 0u64 }
+        let .Some(meta) = write(0u32, q) else {
+            assert false
+            return
+        }
+        assert marrow.WorldWrite.set_player_slot(ME, slot, quiver_stack(meta))
+    }
+}
+
+/// How many of `id` the quiver in `slot` holds.
+priv fn inside(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, id: str) -> u32 {
+    let g: marrow.StackHandle = get(s, slot)
+    assert is_quiver(g)
+    provide { marrow.SimHost(s) } {
+        match read(meta_of(g)) {
+            .Some(q) => {
+                let n: u32 = 0u32
+                for i in 0u64..q.kinds.len() {
+                    if q.kinds[i].hash == h(id) {
+                        n += q.kinds[i].count
+                    }
+                }
+                n
+            },
+            .None => 999_999u32,
+        }
+    }
+}
+
+priv fn chosen(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> u64 {
+    let g: marrow.StackHandle = get(s, slot)
+    provide { marrow.SimHost(s) } {
+        match read(meta_of(g)) {
+            .Some(q) => if q.kinds.len() > 0u64 { q.kinds[q.active].hash } else { 0u64 },
+            .None => 0u64,
+        }
+    }
+}
+
+priv fn pick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, n: u32) -> u32 {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.entity_combat.last_pickup_consumed = 0u32
+    })
+    provide { marrow.SimHost(s) } {
+        on_item_pickup(marrow.ItemPickupEvent {
+            kind: 0u8, player_id: ME, dim: 0i32, entity: ai.EntityId { bits: 0u64 },
+            item_hash: h(id), meta_id: 0u32, count: n, pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        })
+    }
+    marrow.sim_last_pickup_consumed(s)
+}
+
+/// Uses the item with `id` from the given hand, in the air.
+priv fn use_item(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, hand: u8, id: str, meta: u32) -> bool {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = ME
+    ev.hand = hand
+    ev.face = 255u8
+    ev.item_hash = h(id)
+    ev.meta_id = meta
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.current_event = ev })
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } {
+        on_item_action()
+    }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn drawing(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) {
+    let on: bool = !id.is_empty()
+    marrow.sim_set_player_use_state(s, ME, marrow.PlayerUseState {
+        is_using: on, hand: 0u8, ticks_using: 1.0f32, use_duration: 72000i32, item_hash: if on { h(id) } else { 0u64 },
+    })
+}
+
+priv fn tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } {
+        on_server_tick()
+    }
+}
+
+/// A player with a bow in hand and `arrows` plain plus `spectral` spectral arrows in a quiver.
+priv fn archer(quiver_slot: u16, arrows: u32, spectral: u32) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = world()
+    put(s, 0u16, pile("minecraft:bow", 1u32))
+    quiver_in(s, quiver_slot)
+    if spectral > 0u32 {
+        assert pick(s, SPECTRAL, spectral) == spectral
+    }
+    if arrows > 0u32 {
+        assert pick(s, ARROW, arrows) == arrows
+    }
+    s
+}
+
+test "picked up arrows go into the quiver until it is full" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 9u16)
+    assert pick(s, ARROW, 64u32) == 64u32
+    assert pick(s, SPECTRAL, 64u32) == 64u32
+    assert pick(s, ARROW, 100u32) == 100u32
+    assert inside(s, 9u16, ARROW) == 164u32 && inside(s, 9u16, SPECTRAL) == 64u32
+    // Only what fits is taken; the rest is left for the inventory.
+    assert pick(s, ARROW, 64u32) == 28u32
+    assert pick(s, ARROW, 5u32) == 0u32
+    assert inside(s, 9u16, ARROW) == 192u32 && inside(s, 9u16, SPECTRAL) == 64u32
+    assert pick(s, DIRT, 5u32) == 0u32
+}
+
+test "a second quiver takes what the first has no room for, and none takes nothing" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    assert pick(s, ARROW, 3u32) == 0u32
+    quiver_in(s, 40u16)
+    quiver_in(s, 9u16)
+    assert pick(s, ARROW, 256u32) == 256u32
+    assert pick(s, ARROW, 4u32) == 4u32
+    assert inside(s, 40u16, ARROW) == 256u32 && inside(s, 9u16, ARROW) == 4u32
+}
+
+test "a draw moves one arrow out and a shot spends it" {
+    let s = archer(9u16, 10u32, 0u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert lying(s, 40u16, ARROW) == 1u32 && inside(s, 9u16, ARROW) == 9u32
+    // The held use key sends the use again; nothing more moves.
+    drawing(s, "minecraft:bow")
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    tick(s)
+    assert lying(s, 40u16, ARROW) == 1u32 && inside(s, 9u16, ARROW) == 9u32
+    // Vanilla takes the arrow and the draw ends.
+    put(s, 40u16, marrow.stack_handle_empty())
+    drawing(s, "")
+    tick(s)
+    tick(s)
+    assert lying(s, 40u16, ARROW) == 0u32 && inside(s, 9u16, ARROW) == 9u32
+}
+
+test "an unspent arrow goes back and stays the selected one" {
+    let s = archer(9u16, 1u32, 5u32)
+    defer marrow.sim_close(move s)
+    assert chosen(s, 9u16) == h(SPECTRAL)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert lying(s, 40u16, SPECTRAL) == 1u32
+    tick(s)
+    assert lying(s, 40u16, SPECTRAL) == 0u32 && inside(s, 9u16, SPECTRAL) == 5u32
+    assert inside(s, 9u16, ARROW) == 1u32 && chosen(s, 9u16) == h(SPECTRAL)
+}
+
+test "the last arrow of a kind comes back to its place" {
+    let s = archer(9u16, 1u32, 0u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 9u16, ARROW) == 0u32 && lying(s, 40u16, ARROW) == 1u32
+    tick(s)
+    assert inside(s, 9u16, ARROW) == 1u32 && lying(s, 40u16, ARROW) == 0u32
+}
+
+test "with the quiver in the off hand the arrow goes ahead of the inventory arrows" {
+    let s = archer(40u16, 8u32, 0u32)
+    defer marrow.sim_close(move s)
+    put(s, 3u16, pile(SPECTRAL, 4u32))
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert lying(s, 1u16, ARROW) == 1u32 && inside(s, 40u16, ARROW) == 7u32
+    tick(s)
+    assert lying(s, 1u16, ARROW) == 0u32 && inside(s, 40u16, ARROW) == 8u32
+    assert lying(s, 3u16, SPECTRAL) == 4u32
+}
+
+test "nothing moves when no slot would be picked first" {
+    let s = archer(40u16, 8u32, 0u32)
+    defer marrow.sim_close(move s)
+    put(s, 1u16, pile(SPECTRAL, 4u32))
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 40u16, ARROW) == 8u32 && lying(s, 1u16, SPECTRAL) == 4u32 && lying(s, 2u16, ARROW) == 0u32
+}
+
+test "arrows in hand, a spectator and a loaded crossbow leave the quiver alone" {
+    let s = archer(9u16, 8u32, 0u32)
+    defer marrow.sim_close(move s)
+    put(s, 40u16, pile(SPECTRAL, 2u32))
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 9u16, ARROW) == 8u32 && lying(s, 40u16, SPECTRAL) == 2u32
+    put(s, 40u16, marrow.stack_handle_empty())
+    mode(s, ME, 3u8)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 9u16, ARROW) == 8u32
+    mode(s, ME, 0u8)
+    let loaded: u32 = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, "{\"minecraft:charged_projectiles\":[{\"id\":\"minecraft:arrow\"}]}")
+    }
+    assert loaded != 0u32 && loaded != marrow.META_ID_INVALID
+    let _: bool = use_item(s, 0u8, "minecraft:crossbow", loaded)
+    assert inside(s, 9u16, ARROW) == 8u32 && lying(s, 40u16, ARROW) == 0u32
+    let _: bool = use_item(s, 0u8, "minecraft:crossbow", 0u32)
+    assert inside(s, 9u16, ARROW) == 7u32 && lying(s, 40u16, ARROW) == 1u32
+}
+
+test "picked up arrows never take the place of a nocked one" {
+    let s = archer(9u16, 256u32, 0u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    drawing(s, "minecraft:bow")
+    assert pick(s, ARROW, 3u32) == 1u32
+    drawing(s, "")
+    tick(s)
+    // The quiver is full again, so the unshot arrow stays where it is.
+    assert inside(s, 9u16, ARROW) == 256u32 && lying(s, 40u16, ARROW) == 1u32
+}
+
+test "cycling during a draw swaps the nocked arrow" {
+    let s = archer(9u16, 3u32, 5u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    drawing(s, "minecraft:bow")
+    assert lying(s, 40u16, SPECTRAL) == 1u32
+    provide { marrow.SimHost(s) } {
+        cycle_for(ME, true)
+    }
+    assert lying(s, 40u16, ARROW) == 1u32
+    assert inside(s, 9u16, SPECTRAL) == 5u32 && inside(s, 9u16, ARROW) == 2u32
+    drawing(s, "")
+    tick(s)
+    assert inside(s, 9u16, SPECTRAL) == 5u32 && inside(s, 9u16, ARROW) == 3u32
+    assert chosen(s, 9u16) == h(ARROW) && lying(s, 40u16, ARROW) == 0u32
+}
+
+test "cycling changes only the selection" {
+    let s = archer(9u16, 3u32, 5u32)
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        cycle_for(ME, false)
+    }
+    assert chosen(s, 9u16) == h(ARROW) && inside(s, 9u16, ARROW) == 3u32 && inside(s, 9u16, SPECTRAL) == 5u32
+    provide { marrow.SimHost(s) } {
+        cycle_for(ME, false)
+    }
+    assert chosen(s, 9u16) == h(SPECTRAL)
+}
+
+/// One click in an inventory screen; the staged result, if any.
+priv fn click(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, action: u8, meta: u32, other: str, n: u32, on_me: bool) -> Option<marrow.ItemStackClickResult> {
+    let c: marrow.ItemStackClickContext = marrow.item_stack_click_context_empty()
+    c.self_item_hash = quiver_hash()
+    c.self_meta_id = meta
+    c.self_count = 1u32
+    c.other_item_hash = if n == 0u32 { 0u64 } else { h(other) }
+    c.other_count = n
+    c.player_id = ME
+    c.action = action
+    c.flags = marrow.STACK_CLICK_FLAG_ALLOW_MOD
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = ME
+    ev.item_hash = quiver_hash()
+    ev.flags = if on_me { marrow.EV_FLAG_ITEM_STACK_ON_ME } else { marrow.EV_FLAG_ITEM_STACK_ON_OTHER }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.current_event = ev
+        marrow.sim_set_item_stack_click(mut st, .Some(c))
+    })
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } {
+        on_item_action()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.ItemStackClickResult>>(s, |mut st: marrow.SimState| -> Option<marrow.ItemStackClickResult> { st.tooltip.stack_click_result })
+}
+
+test "right clicks put arrows in and take a stack out" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 9u16)
+    let empty: u32 = meta_of(get(s, 9u16))
+    let .Some(a) = click(s, 1u8, empty, ARROW, 64u32, true) else {
+        assert false
+        return
+    }
+    assert a.other_count == 0u32 && a.other_item_hash == 0u64 && a.self_item_hash == quiver_hash() && a.self_count == 1u32
+    put(s, 9u16, quiver_stack(a.self_meta_id))
+    assert inside(s, 9u16, ARROW) == 64u32
+    let .Some(b) = click(s, 1u8, a.self_meta_id, ARROW, 0u32, false) else {
+        assert false
+        return
+    }
+    assert b.other_item_hash == h(ARROW) && b.other_count == 64u32
+    put(s, 9u16, quiver_stack(b.self_meta_id))
+    assert inside(s, 9u16, ARROW) == 0u32
+}
+
+test "a nearly full quiver takes only what fits from a click" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 9u16)
+    assert pick(s, ARROW, 250u32) == 250u32
+    let .Some(a) = click(s, 1u8, meta_of(get(s, 9u16)), ARROW, 64u32, false) else {
+        assert false
+        return
+    }
+    assert a.other_count == 58u32 && a.other_item_hash == h(ARROW)
+}
+
+test "left clicks are vanilla's, and other items do not go in" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 9u16)
+    let meta: u32 = meta_of(get(s, 9u16))
+    assert click(s, 0u8, meta, ARROW, 5u32, true).is_none()
+    assert !marrow.sim_event_cancelled(s)
+    assert click(s, 1u8, meta, DIRT, 5u32, true).is_none()
+    assert marrow.sim_event_cancelled(s)
+}
+
+priv fn dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> u32 {
+    let all: Vec<marrow.SimDroppedItemEx> = marrow.sim_dropped_items_ex(s)
+    let n: u32 = 0u32
+    for i in 0u64..all.len() {
+        if all[i].stack.key.bits == h(id) {
+            n += all[i].stack.amount.to_u32()
+        }
+    }
+    n
+}
+
+test "using a quiver in the main hand empties it onto the ground" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 0u16)
+    assert pick(s, ARROW, 100u32) == 100u32
+    assert pick(s, SPECTRAL, 7u32) == 7u32
+    let meta: u32 = meta_of(get(s, 0u16))
+    assert !use_item(s, 1u8, QUIVER_ID, meta)
+    assert dropped(s, ARROW) == 0u32 && inside(s, 0u16, ARROW) == 100u32
+    assert use_item(s, 0u8, QUIVER_ID, meta)
+    assert dropped(s, ARROW) == 100u32 && dropped(s, SPECTRAL) == 7u32
+    assert inside(s, 0u16, ARROW) == 0u32 && inside(s, 0u16, SPECTRAL) == 0u32
+}
+
+priv fn lose(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta: u32, reason: u8) {
+    provide { marrow.SimHost(s) } {
+        on_item_lost(marrow.ItemLostEvent {
+            entity: ai.EntityId { bits: 1u64 }, dim: 0i32, x: 1.0f64, y: 64.0f64, z: 1.0f64, reason: reason,
+            thrower_hi: 0u64, thrower_lo: 0u64, item_hash: quiver_hash(), count: 1u32, meta_id: meta,
+        })
+    }
+}
+
+test "a destroyed quiver spills its arrows, a despawned one does not" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    quiver_in(s, 9u16)
+    assert pick(s, ARROW, 70u32) == 70u32
+    let meta: u32 = meta_of(get(s, 9u16))
+    lose(s, meta, marrow.ITEM_LOST_AGE)
+    assert dropped(s, ARROW) == 0u32
+    lose(s, meta, marrow.ITEM_LOST_DAMAGE)
+    assert dropped(s, ARROW) == 70u32
+}
+
+test "a quiver the host will not write keeps what it has and takes nothing" {
+    let s = archer(9u16, 10u32, 0u32)
+    defer marrow.sim_close(move s)
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_COMPONENT_CONTAINER, 1u16))
+    assert pick(s, ARROW, 5u32) == 0u32
+    assert inside(s, 9u16, ARROW) == 10u32
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_COMPONENT_CONTAINER, 1u16))
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 9u16, ARROW) == 10u32 && lying(s, 40u16, ARROW) == 0u32
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+    assert pick(s, ARROW, 5u32) == 0u32
+    assert inside(s, 9u16, ARROW) == 10u32
+    marrow.sim_set_faults(s, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    assert inside(s, 9u16, ARROW) == 10u32 && lying(s, 40u16, ARROW) == 0u32
+}
+
+priv fn wheel(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, held: bool) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_keybind(mut st, marrow.channel_hash("simple_quiver:arrow_cycle"), held)
+        marrow.sim_set_raw_input_event(mut st, .Some(marrow.RawInputEvent {
+            kind: marrow.RAW_INPUT_SCROLL, action: 0u8, mods: 0u8, flags: 0u8, code: 0i32, native_code: 0x3F80_0000i32,
+        }))
+    })
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } {
+        on_input()
+    }
+    marrow.sim_event_cancelled(s)
+}
+
+test "the wheel is taken only while the key is held and a quiver is carried" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let _ = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    mode(s, marrow.LOCAL_PLAYER_ID, 0u8)
+    assert !wheel(s, true)
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.set_player_slot(marrow.LOCAL_PLAYER_ID, 9u16, quiver_stack(0u32))
+    }
+    assert !wheel(s, false)
+    assert wheel(s, true)
+}
+
+test "the HUD and tooltip read the carried quiver" {
+    let s = archer(9u16, 3u32, 2u32)
+    defer marrow.sim_close(move s)
+    let held: marrow.StackHandle = get(s, 9u16)
+    let _ = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    mode(s, marrow.LOCAL_PLAYER_ID, 0u8)
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.set_player_slot(marrow.LOCAL_PLAYER_ID, 9u16, held)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let c: marrow.TooltipContext = marrow.tooltip_context_empty()
+        c.item_hash = quiver_hash()
+        c.meta_id = meta_of(held)
+        c.count = 1u32
+        marrow.sim_set_tooltip_context(mut st, .Some(c))
+    })
+    provide { marrow.SimHost(s) } {
+        on_hud_2d()
+        on_hud_2d()
+        on_item_tooltip()
+    }
+}
+
+test "cycling keeps arrows that joined the nocked one" {
+    let s = archer(9u16, 3u32, 5u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    drawing(s, "minecraft:bow")
+    // A give command or another mod adds to the stack being drawn.
+    put(s, 40u16, pile(SPECTRAL, 10u32))
+    provide { marrow.SimHost(s) } {
+        cycle_for(ME, true)
+    }
+    drawing(s, "")
+    tick(s)
+    assert inside(s, 9u16, SPECTRAL) + lying(s, 40u16, SPECTRAL) == 14u32
+    assert inside(s, 9u16, ARROW) == 3u32
+}
+
+test "nothing moves for a dead player, and the arrow goes back after respawn" {
+    let s = archer(9u16, 3u32, 5u32)
+    defer marrow.sim_close(move s)
+    let _: bool = use_item(s, 0u8, "minecraft:bow", 0u32)
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = marrow.PLAYER_FLAG_DEAD
+    marrow.sim_set_player_vitals(s, ME, .Some(v))
+    tick(s)
+    provide { marrow.SimHost(s) } {
+        cycle_for(ME, true)
+    }
+    assert lying(s, 40u16, SPECTRAL) == 1u32 && inside(s, 9u16, SPECTRAL) == 4u32 && inside(s, 9u16, ARROW) == 3u32
+    // Respawned with keepInventory: the arrow is still where it was.
+    mode(s, ME, 0u8)
+    tick(s)
+    tick(s)
+    assert lying(s, 40u16, SPECTRAL) == 0u32 && inside(s, 9u16, SPECTRAL) == 5u32
+}

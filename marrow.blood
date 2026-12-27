@@ -1,0 +1,26 @@
+// Unofficial Marrow port of Quiver by Strubbelkopp (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "simplequiver"
+    name: "Simple Quiver (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "A quiver that carries 256 arrows, feeds your bow and crossbow, and lets you pick the next arrow. Unofficial Marrow port of Quiver."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Strubbelkopp (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-simplequiver"
+    homepage: "https://github.com/G9Pedro/marrow-simplequiver"
+    issues: "https://github.com/G9Pedro/marrow-simplequiver/issues"
+    icon: "assets/simple_quiver/icon.png"
+    namespaces: ["simple_quiver"]
+    include_c_tags: true
+    caps: [.WorldRead, .WorldWrite, .Assets, .Net, .Input, .InputWrite, .Hud]
+    hooks: [.ServerTick, .ItemAction, .ItemPickup, .ItemLost, .NetC2s, .ClientTick, .Input, .Hud2d, .ItemTooltip, .WorldLoad, .Shutdown]
+    item_uses: ["minecraft:bow", "minecraft:crossbow"]
+    keybinds: [
+        Keybind { id: "simple_quiver:arrow_cycle", category: "simple_quiver:category", default_key: 82, context: .InGame }
+    ]
+    deps: []
+}

@@ -1,0 +1,13 @@
+{
+  "model": {
+    "type": "minecraft:range_dispatch",
+    "property": "minecraft:custom_model_data",
+    "index": 0,
+    "entries": [
+      { "threshold": 0.001, "model": { "type": "minecraft:model", "model": "simple_quiver:item/quiver_barely_filled", "tints": [ { "type": "minecraft:dye", "default": -3376314 }, { "type": "minecraft:constant", "value": -1 } ] } },
+      { "threshold": 0.33, "model": { "type": "minecraft:model", "model": "simple_quiver:item/quiver_half_filled", "tints": [ { "type": "minecraft:dye", "default": -3376314 }, { "type": "minecraft:constant", "value": -1 } ] } },
+      { "threshold": 0.66, "model": { "type": "minecraft:model", "model": "simple_quiver:item/quiver_filled", "tints": [ { "type": "minecraft:dye", "default": -3376314 }, { "type": "minecraft:constant", "value": -1 } ] } }
+    ],
+    "fallback": { "type": "minecraft:model", "model": "simple_quiver:item/quiver", "tints": [ { "type": "minecraft:dye", "default": -3376314 }, { "type": "minecraft:constant", "value": -1 } ] }
+  }
+}

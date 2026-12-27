@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_dye",
+  "dye": "#minecraft:dyes",
+  "group": "quiver",
+  "result": {
+    "id": "simple_quiver:quiver"
+  },
+  "target": "simple_quiver:quiver"
+}

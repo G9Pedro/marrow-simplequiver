@@ -1,0 +1,195 @@
+namespace simplequiver
+
+// The cycle key with the mouse wheel, the selected arrow beside the hotbar, and the tooltip.
+
+const GRAY: u32 = 0xAAAAAAFFu32
+const WHITE: u32 = 0xFFFF_FFFFu32
+const CELL: u64 = 18u64
+/// Most kinds drawn in the tooltip grid.
+const SHOWN: u64 = 63u64
+/// Client ticks to wait for the server to change the selection.
+const ANNOUNCE_TICKS: u32 = 40u32
+
+priv struct Client {
+    wait: u32
+    hash: u64
+    meta: u32
+    /// The quivers the drawn arrow was read from.
+    seen: u64
+    shown: Option<Kind>
+}
+
+priv fn claim_client() -> Option<marrow.StateLease<std.Box<Client>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<Client>>() {
+        std.Box.new<Client>(Client { wait: 0u32, hash: 0u64, meta: 0u32, seen: 0u64, shown: .None })
+    }
+}
+
+/// `selected`, read again only when a carried quiver changed: decoding one every frame is slow.
+priv fn drawn(mut c: Client) -> Option<Kind> needs { marrow.WorldRead } {
+    let seen: u64 = 0u64
+    for i in 0u64..SEARCH_SLOTS {
+        let s: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, search_slot(i))
+        if is_quiver(s) {
+            seen = std.hash.xxh64("$seen:${meta_of(s)}", 1u64)
+        }
+    }
+    if seen != c.seen {
+        c.seen = seen
+        c.shown = selected()
+    }
+    c.shown
+}
+
+/// Component ids are only good for one world.
+pub fn reset_client() needs { marrow.Core } {
+    marrow.state_drop<std.Box<Client>>()
+}
+
+priv fn me_spectating() -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) is .Some(v) && v.game_mode == 3u8
+}
+
+/// The selected arrow of this player's quiver.
+priv fn selected() -> Option<Kind> needs { marrow.WorldRead } {
+    let .Some((_slot, _meta, q)) = loaded_quiver(marrow.LOCAL_PLAYER_ID) else { return .None }
+    .Some(q.kinds[q.active])
+}
+
+priv fn has_quiver() -> bool needs { marrow.WorldRead } {
+    for i in 0u64..SEARCH_SLOTS {
+        if is_quiver(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, search_slot(i))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn name_of(kind: Kind) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = marrow.WorldRead.item_text_for(kind.hash, kind.meta, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut buf).to_u64()
+    if n == 0u64 || n > 256u64 {
+        return ""
+    }
+    let t: str = std.text.from_utf8_slice(buf[0u64..n]) catch { std.Malformed { .. } => "" }
+    t.clone()
+}
+
+priv fn selected_line(kind: Kind) -> str needs { marrow.WorldRead, marrow.Assets } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = marrow.Assets.localize(marrow.channel_hash("item.simple_quiver.quiver.selected_arrow"), mut buf).to_u64()
+    let head: str = if n == 0u64 || n > 128u64 {
+        "Selected: "
+    } else {
+        let t: str = std.text.from_utf8_slice(buf[0u64..n]) catch { std.Malformed { .. } => "Selected: " }
+        t.clone()
+    }
+    "$head${name_of(kind)}"
+}
+
+/// The wheel moves the selection while the key is held, and leaves the hotbar alone.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net, marrow.WorldRead } {
+    let .Some(ev) = marrow.Input.raw_event() else { return }
+    if ev.kind != marrow.RAW_INPUT_SCROLL || marrow.Ui.gui_screen_open()
+        || !marrow.Input.keybind_down(marrow.channel_hash("simple_quiver:arrow_cycle")) {
+        return
+    }
+    if me_spectating() || !has_quiver() {
+        return
+    }
+    marrow.Core.cancel_event()
+    // The vertical amount arrives as the bits of an `f32`, whose sign is the sign of the `i32`.
+    if ev.native_code == 0i32 {
+        return
+    }
+    let press: [u8; 1] = [if ev.native_code > 0i32 { 1u8 } else { 0u8 }]
+    if !marrow.Net.send_server(channel(), press) {
+        return
+    }
+    if selected() is .Some(kind) && claim_client() is .Some(lease) {
+        defer marrow.state_release<std.Box<Client>>(move lease)
+        let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+        v[0u64].wait = ANNOUNCE_TICKS
+        v[0u64].hash = kind.hash
+        v[0u64].meta = kind.meta
+    }
+}
+
+/// Names the new arrow above the hotbar once the server's change has arrived.
+pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui, marrow.Assets } {
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    if v[0u64].wait == 0u32 {
+        return
+    }
+    v[0u64].wait -= 1u32
+    let .Some(kind) = selected() else { return }
+    if same_arrow(kind, v[0u64].hash, v[0u64].meta) {
+        return
+    }
+    v[0u64].wait = 0u32
+    let _m: bool = marrow.Ui.add_client_message(selected_line(kind), marrow.MSG_KIND_ACTIONBAR)
+}
+
+/// An extra slot on the other side of the hotbar from the off hand.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    // The hook also runs over container screens, where there is no hotbar to sit beside.
+    if me_spectating() || marrow.Ui.gui_screen_open() {
+        return
+    }
+    let .Some(lease) = claim_client() else { return }
+    defer marrow.state_release<std.Box<Client>>(move lease)
+    let v: [Client] = std.Box.view_of_mut<Client>(mut lease.value)
+    let .Some(kind) = drawn(mut v[0u64]) else { return }
+    let (w, h): (f32, f32) = marrow.Ui.viewport()
+    let left_handed: bool = marrow.Ui.hud_bars() is .Some(b) && b.main_arm == marrow.MAIN_ARM_LEFT
+    let middle: f32 = std.f32.floor(w * 0.5f32)
+    let x: f32 = if left_handed { middle - 120.0f32 } else { middle + 91.0f32 }
+    let sprite: str = if left_handed { "minecraft:hud/hotbar_offhand_left" } else { "minecraft:hud/hotbar_offhand_right" }
+    let _s: bool = marrow.Ui.sprite(std.hash.xxh64(sprite, 0u64), marrow.rect(0.0f32, 0.0f32, 29.0f32, 24.0f32), marrow.rect(x, h - 23.0f32, 29.0f32, 24.0f32), WHITE)
+    let view: marrow.ItemView = marrow.item_view_empty()
+    let stack: marrow.StackHandle = arrow_stack(kind, kind.count)
+    view.key = marrow.stack_handle_icon_key(stack)
+    view.nbt_hash = kind.meta.to_u64()
+    view.count = kind.count
+    view.count_i64 = kind.count.to_i64()
+    let item_x: f32 = if left_handed { x + 3.0f32 } else { x + 10.0f32 }
+    marrow.Ui.item("simplequiver.selected", view, marrow.rect(item_x, h - 19.0f32, 16.0f32, 16.0f32))
+}
+
+/// The arrows as a grid with the selected one lit, and how full the quiver is.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || ctx.item_hash != quiver_hash() {
+        return
+    }
+    let .Some(q) = read(ctx.meta_id) else { return }
+    // The grid stands in for vanilla's list of what is inside.
+    let _h: bool = marrow.Ui.tooltip_hide_component(std.hash.xxh64("minecraft:container", 0u64))
+    if q.kinds.len() > 0u64 {
+        let _a: bool = marrow.Ui.tooltip_add_line(selected_line(q.kinds[q.active]), GRAY, 0u8)
+    }
+    let _b: bool = marrow.Ui.tooltip_add_line("${occupancy(q)}/$CAPACITY", GRAY, 0u8)
+    if q.kinds.len() == 0u64 {
+        return
+    }
+    let shown: u64 = std.num.min(q.kinds.len(), SHOWN)
+    let columns: u64 = 2u64
+    while columns * columns < shown + 1u64 {
+        columns += 1u64
+    }
+    let rows: u64 = (shown + columns - 1u64) / columns
+    let cmds: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+    for i in 0u64..shown {
+        let x: i32 = ((i % columns) * CELL).to_u32().to_i32()
+        let y: i32 = ((i / columns) * CELL).to_u32().to_i32()
+        let _s: bool = marrow.tooltip_cmd_blit_sprite(mut cmds, "minecraft:container/bundle/slot_background", x - 3i32, y - 3i32, 24u16, 24u16, WHITE)
+        if i == q.active {
+            let _f: bool = marrow.tooltip_cmd_fill(mut cmds, x + 1i32, y + 1i32, 16u16, 16u16, 0xFFFFFF80u32)
+        }
+        let k: Kind = q.kinds[i]
+        let _i: bool = marrow.tooltip_cmd_item(mut cmds, x + 1i32, y + 1i32, k.hash, k.meta, k.count)
+    }
+    let _t: u32 = marrow.Ui.tooltip_add_component((columns * CELL).to_u32().to_u16(), (rows * CELL + 2u64).to_u32().to_u16(), cmds.buf.view_of())
+}

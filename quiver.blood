@@ -1,0 +1,394 @@
+namespace simplequiver
+
+// The quiver item and what it holds. The arrows are a `minecraft:container` on the item, so they
+// keep every component, go wherever the item goes and are never written anywhere else.
+
+pub const QUIVER_ID: str = "simple_quiver:quiver"
+/// Room in one quiver, counted in ordinary arrows.
+pub const CAPACITY: u32 = 256u32
+/// Inventory slot of the off hand.
+pub const OFFHAND: u16 = 40u16
+/// Most bytes of one item's component patch, with room under the 65256 the host keeps.
+const PATCH_MAX: u64 = 60000u64
+const SLOTS: u64 = 256u64
+const FILL_KEY: str = "simple_quiver:fill"
+const ACTIVE_KEY: str = "simple_quiver:active"
+
+pub fn quiver_hash() -> u64 {
+    std.hash.xxh64(QUIVER_ID, 0u64)
+}
+
+/// One kind of arrow in a quiver.
+@derive(Copy)
+pub struct Kind {
+    pub hash: u64
+    pub meta: u32
+    pub damage: u32
+    /// Most of this arrow in one ordinary stack.
+    pub size: u32
+    pub count: u32
+}
+
+pub struct Quiver {
+    /// Newest kind first, as upstream keeps them.
+    pub kinds: Vec<Kind>
+    /// The kind the next shot takes.
+    pub active: u64
+}
+
+/// The stack of `kind` with `count` of it.
+pub fn arrow_stack(kind: Kind, count: u32) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(kind.hash), amount: count.to_i64(), aux_val: kind.meta.to_u64() }
+}
+
+pub fn quiver_stack(meta: u32) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(quiver_hash()), amount: 1i64, aux_val: meta.to_u64() }
+}
+
+pub fn meta_of(s: marrow.StackHandle) -> u32 {
+    (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn is_quiver(s: marrow.StackHandle) -> bool {
+    !marrow.stack_handle_is_empty(s) && s.key.bits == quiver_hash()
+}
+
+/// The room one arrow of this stack size takes.
+pub fn weight(size: u32) -> u32 {
+    if size == 0u32 || size >= 64u32 { 1u32 } else { 64u32 / size }
+}
+
+pub fn occupancy(q: Quiver) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..q.kinds.len() {
+        total += q.kinds[i].count * weight(q.kinds[i].size)
+    }
+    total
+}
+
+pub fn room_for(q: Quiver, size: u32) -> u32 {
+    let used: u32 = occupancy(q)
+    if used >= CAPACITY { 0u32 } else { (CAPACITY - used) / weight(size) }
+}
+
+pub fn same_arrow(a: Kind, hash: u64, meta: u32) -> bool {
+    a.hash == hash && a.meta == meta
+}
+
+priv fn find_kind(q: Quiver, hash: u64, meta: u32) -> Option<u64> {
+    for i in 0u64..q.kinds.len() {
+        if same_arrow(q.kinds[i], hash, meta) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Puts `kind` at `at`, moving the later kinds up.
+priv fn insert_at(mut q: Quiver, at: u64, kind: Kind) {
+    let next: Vec<Kind> = Vec.new<Kind>()
+    for i in 0u64..q.kinds.len() {
+        if i == at {
+            next.push(kind)
+        }
+        next.push(q.kinds[i])
+    }
+    if at >= q.kinds.len() {
+        next.push(kind)
+    }
+    q.kinds = move next
+}
+
+priv fn remove_at(mut q: Quiver, at: u64) {
+    let next: Vec<Kind> = Vec.new<Kind>()
+    for i in 0u64..q.kinds.len() {
+        if i != at {
+            next.push(q.kinds[i])
+        }
+    }
+    q.kinds = move next
+}
+
+/// Adds up to `n` of `kind` and returns how many went in. A new kind goes to the front and the
+/// selection stays on the arrow it was on.
+pub fn add(mut q: Quiver, kind: Kind, n: u32) -> u32 {
+    let take: u32 = std.num.min(n, room_for(q, kind.size))
+    if take == 0u32 {
+        return 0u32
+    }
+    if find_kind(q, kind.hash, kind.meta) is .Some(i) {
+        q.kinds[i].count += take
+    } else {
+        q.active = if q.kinds.len() > 0u64 { q.active + 1u64 } else { 0u64 }
+        let fresh: Kind = kind
+        fresh.count = take
+        insert_at(mut q, 0u64, fresh)
+    }
+    take
+}
+
+/// Takes one of the selected kind: the arrow and where it sat.
+pub fn take_selected(mut q: Quiver) -> Option<(Kind, u64)> {
+    if q.kinds.len() == 0u64 {
+        return .None
+    }
+    let at: u64 = std.num.min(q.active, q.kinds.len() - 1u64)
+    let one: Kind = q.kinds[at]
+    one.count = 1u32
+    q.kinds[at].count -= 1u32
+    if q.kinds[at].count == 0u32 {
+        remove_at(mut q, at)
+        q.active = if at > 0u64 { at - 1u64 } else { 0u64 }
+    }
+    .Some((one, at))
+}
+
+/// Puts back an arrow `take_selected` gave and selects it again. The caller checks the room.
+pub fn put_back(mut q: Quiver, kind: Kind, at: u64) {
+    if find_kind(q, kind.hash, kind.meta) is .Some(i) {
+        q.kinds[i].count += 1u32
+        q.active = i
+    } else {
+        let spot: u64 = std.num.min(at, q.kinds.len())
+        let one: Kind = kind
+        one.count = 1u32
+        insert_at(mut q, spot, one)
+        q.active = spot
+    }
+}
+
+/// Takes the first stack out, as a right click with nothing does.
+pub fn remove_first(mut q: Quiver) -> Option<Kind> {
+    if q.kinds.len() == 0u64 {
+        return .None
+    }
+    let out: Kind = q.kinds[0u64]
+    out.count = std.num.min(out.count, std.num.max(std.num.min(out.size, 64u32), 1u32))
+    q.kinds[0u64].count -= out.count
+    if q.kinds[0u64].count == 0u32 {
+        remove_at(mut q, 0u64)
+        if q.active > 0u64 {
+            q.active -= 1u64
+        }
+    }
+    .Some(out)
+}
+
+/// Selects the next or the last kind. `false` with fewer than two.
+pub fn cycle(mut q: Quiver, forward: bool) -> bool {
+    let n: u64 = q.kinds.len()
+    if n <= 1u64 {
+        return false
+    }
+    let at: u64 = std.num.min(q.active, n - 1u64)
+    q.active = if forward { (at + 1u64) % n } else { (at + n - 1u64) % n }
+    true
+}
+
+pub fn size_of(hash: u64, meta: u32) -> u32 needs { marrow.WorldRead } {
+    if marrow.WorldRead.item_details_for(hash, meta) is .Some(d) {
+        std.num.max(std.num.min(d.max_stack, 99u32), 1u32)
+    } else {
+        64u32
+    }
+}
+
+/// The custom data of the components `meta`, `.None` when it has some that cannot be read.
+priv fn custom_doc(meta: u32) -> Option<nbt.NbtDoc> needs { marrow.WorldRead } {
+    if meta == 0u32 {
+        return .Some(nbt.NbtDoc.new())
+    }
+    let key: u64 = component.component_key_hash(component.KEY_CUSTOM_DATA)
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let n: i64 = marrow.WorldRead.component_read(meta, key, mut buf.view_of_mut())
+    if n <= 0i64 {
+        return .Some(nbt.NbtDoc.new())
+    }
+    if n.to_u64() > PATCH_MAX {
+        return .None
+    }
+    // Another mod may have put much more on the item than the two numbers this one does.
+    if n.to_u64() > buf.len() {
+        buf = Vec.filled<u8>(n.to_u64(), 0u8)
+        if marrow.WorldRead.component_read(meta, key, mut buf.view_of_mut()) != n {
+            return .None
+        }
+    }
+    let doc: nbt.NbtDoc = nbt.decode_nbt(buf.view_of()[0u64..n.to_u64()], 8u32, 512u32) catch { _ => return .None }
+    .Some(move doc)
+}
+
+priv fn number(doc: nbt.NbtDoc, key: str) -> u64 {
+    let .Some(node) = nbt.NbtDoc.get_field(doc, doc.root, key) else { return 0u64 }
+    let v: i64 = nbt.NbtDoc.as_i64(doc, node) ?? 0i64
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+/// What the quiver with components `meta` holds. `.None` when it cannot be read in full: such a
+/// quiver is left exactly as it is, because writing it back would lose arrows.
+pub fn read(meta: u32) -> Option<Quiver> needs { marrow.WorldRead } {
+    if meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    let q: Quiver = Quiver { kinds: Vec.new<Kind>(), active: 0u64 }
+    if meta == 0u32 {
+        return .Some(move q)
+    }
+    let .Some(doc) = custom_doc(meta) else { return .None }
+    let slots: Vec<marrow.ContainerSlot> = Vec.filled<marrow.ContainerSlot>(SLOTS, marrow.container_slot_empty())
+    let total: u32 = marrow.WorldRead.item_container_slots(meta, 0u32, mut slots.view_of_mut())
+    if total.to_u64() > SLOTS {
+        return .None
+    }
+    for i in 0u64..total.to_u64() {
+        let s: marrow.ContainerSlot = slots[i]
+        if s.item_hash == 0u64 || s.count == 0u32 || s.meta_id == marrow.META_ID_INVALID {
+            return .None
+        }
+        let last: u64 = q.kinds.len()
+        if last > 0u64 && same_arrow(q.kinds[last - 1u64], s.item_hash, s.meta_id) {
+            q.kinds[last - 1u64].count += s.count
+        } else {
+            q.kinds.push(Kind {
+                hash: s.item_hash,
+                meta: s.meta_id,
+                damage: s.damage,
+                size: size_of(s.item_hash, s.meta_id),
+                count: s.count,
+            })
+        }
+    }
+    // The stored fill and the arrows read back have to agree on whether there is anything.
+    if total == 0u32 && number(doc, FILL_KEY) > 0u64 {
+        return .None
+    }
+    if q.kinds.len() > 0u64 {
+        q.active = std.num.min(number(doc, ACTIVE_KEY), q.kinds.len() - 1u64)
+    }
+    .Some(move q)
+}
+
+/// The fill as a fraction of one, for the item model.
+priv fn fraction(used: u32) -> str {
+    if used >= CAPACITY {
+        return "1.0"
+    }
+    let parts: u64 = used.to_u64() * 1_000_000u64 / CAPACITY.to_u64()
+    let digits: str = "${1_000_000u64 + parts}"
+    let tail: str = digits[1u64..digits.len()]
+    "0.$tail"
+}
+
+/// The custom data patch for `q`, keeping whatever else is on the item.
+priv fn data_patch(mut doc: nbt.NbtDoc, used: u32, active: u64) -> Vec<u8> {
+    let root: u32 = doc.root
+    let _a: u32 = nbt.NbtDoc.put_int(mut doc, root, FILL_KEY, used.to_i32())
+    let _b: u32 = nbt.NbtDoc.put_int(mut doc, root, ACTIVE_KEY, active.to_u32().to_i32())
+    let raw: Vec<u8> = nbt.encode_nbt(doc)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, component.KEY_CUSTOM_DATA, raw.view_of())
+    component.encode_patch(patch)
+}
+
+priv fn slots_of(q: Quiver) -> Vec<marrow.ContainerSlot> {
+    let out: Vec<marrow.ContainerSlot> = Vec.new<marrow.ContainerSlot>()
+    for i in 0u64..q.kinds.len() {
+        let k: Kind = q.kinds[i]
+        let left: u32 = k.count
+        let chunk: u32 = std.num.max(std.num.min(k.size, 64u32), 1u32)
+        while left > 0u32 {
+            let n: u32 = std.num.min(left, chunk)
+            let s: marrow.ContainerSlot = marrow.container_slot_empty()
+            s.slot = out.len().to_u32().to_u16()
+            s.count = n
+            s.item_hash = k.hash
+            s.meta_id = k.meta
+            s.damage = k.damage
+            out.push(s)
+            left -= n
+        }
+    }
+    move out
+}
+
+/// The components of the quiver holding `q`, on top of `base`. `.None` when the host would not
+/// keep exactly these arrows; then nothing may be taken from anywhere.
+pub fn write(base: u32, q: Quiver) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if base == marrow.META_ID_INVALID {
+        return .None
+    }
+    let slots: Vec<marrow.ContainerSlot> = slots_of(q)
+    if slots.len() > SLOTS {
+        return .None
+    }
+    let .Some(doc) = custom_doc(base) else { return .None }
+    let boxed: u32 = marrow.WorldWrite.component_set_container(base, slots.view_of())
+    if boxed == marrow.META_ID_INVALID {
+        return .None
+    }
+    let used: u32 = occupancy(q)
+    let patch: Vec<u8> = data_patch(mut doc, used, q.active)
+    let tagged: u32 = marrow.WorldWrite.component_merge(boxed, patch.view_of())
+    if tagged == 0u32 || tagged == marrow.META_ID_INVALID {
+        return .None
+    }
+    let model: str = if used == 0u32 {
+        "\"!minecraft:custom_model_data\":{}"
+    } else {
+        "\"minecraft:custom_model_data\":{\"floats\":[${fraction(used)}]}"
+    }
+    let looks: str = "{\"minecraft:max_stack_size\":1,$model}"
+    let meta: u32 = marrow.WorldWrite.component_intern_snbt(tagged, marrow.SNBT_ITEM_COMPONENTS, looks)
+    if meta == 0u32 || meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    // Arrows are taken from their source on the strength of this read.
+    let .Some(back) = read(meta) else { return .None }
+    if back.kinds.len() != q.kinds.len() || occupancy(back) != used {
+        return .None
+    }
+    for i in 0u64..q.kinds.len() {
+        if back.kinds[i].hash != q.kinds[i].hash || back.kinds[i].count != q.kinds[i].count {
+            return .None
+        }
+    }
+    let probe: [u8; 4] = [0u8; 4]
+    let whole: i64 = marrow.WorldRead.component_export(meta, mut probe)
+    // A slot write whose stack cannot be built does nothing, so check that first.
+    if whole <= 0i64 || whole.to_u64() > PATCH_MAX
+        || marrow.WorldRead.item_details_for(quiver_hash(), meta).is_none() {
+        return .None
+    }
+    .Some(meta)
+}
+
+/// Registers the item.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_item("simple_quiver", "quiver", content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    })
+    let _t: bool = pack.add_item_tab_placement("simple_quiver", "quiver", "minecraft", "combat", "minecraft:crossbow")
+    let _b: bool = pack.set_item_bar("simple_quiver", "quiver", FILL_KEY, "", CAPACITY, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, 0x0066_66FFu32, 0u8)
+}
